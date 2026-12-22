@@ -9,7 +9,8 @@ Usage:
     # memwatch deteksi kontradiksi dengan memory lama
 """
 
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List
+
 from ..core import MemWatch
 
 
@@ -72,7 +73,8 @@ class WatchedMemory:
         )
 
         # Tambahkan fresh memories sebagai context tambahan
-        all_memories = self.watch.store.get_all_active()
+        self.watch.refresh()
+        all_memories = self.watch.store.get_all_live()
         fresh = [
             m for m in all_memories
             if m.freshness_score >= self.watch.stale_threshold

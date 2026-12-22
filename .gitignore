@@ -29,6 +29,7 @@ htmlcov/
 *.db-journal
 *.db-shm
 *.db-wal
+*.db-wal
 
 # IDE
 .vscode/

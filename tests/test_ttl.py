@@ -1,5 +1,4 @@
-import pytest
-from memwatch.ttl_config import TTLConfig, MemoryCategory, CategoryTTL
+from memwatch.ttl_config import CategoryTTL, MemoryCategory, TTLConfig
 
 
 class TestTTLConfig:

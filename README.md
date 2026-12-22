@@ -1,6 +1,6 @@
 # memwatch
 
-![CI](https://github.com/USERNAME/memwatch/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/kresnapandu/memwatch/actions/workflows/ci.yml/badge.svg)
 ![PyPI](https://img.shields.io/pypi/v/memwatch)
 ![Python](https://img.shields.io/pypi/pyversions/memwatch)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -59,13 +59,21 @@ mw.add("city", "Jakarta", category="location")
 
 result = mw.check("I just moved to Surabaya for my new job at Anthropic")
 print(result.summary)
-# "2 contradiction(s) detected. 0 stale memories."
+# "2 contradictions detected."
 
 print(result.suggested_updates)
 # [
-#   {"action": "UPDATE", "memory_key": "employer", "old_value": "Google", ...},
-#   {"action": "UPDATE", "memory_key": "city", "old_value": "Jakarta", ...}
+#   {"action": "UPDATE", "memory_key": "employer", "old_value": "Google", "new_value": "anthropic", ...},
+#   {"action": "UPDATE", "memory_key": "city", "old_value": "Jakarta", "new_value": "surabaya", ...}
 # ]
+
+mw.check("I left Google last month")        # DEFINITE: departure from stored value
+mw.check("I'm not sure, but Google is great")  # nothing: negation is in another clause
+mw.check("I know what I want for dinner")   # nothing: "know" is not the keyword "now"
+
+# Only act on confident results, and serialize for logs / APIs
+result = mw.check("I moved to Bandung", min_confidence=0.6)
+payload = result.to_dict()
 ```
 
 For zero-dependency, pure-stdlib usage (no sentence-transformers needed):
@@ -84,6 +92,7 @@ memwatch add role "Software Engineer" --category employment
 
 # Check new text for contradictions
 memwatch check "I moved to Surabaya and started at Anthropic"
+memwatch check "I left Google" --min-confidence 0.6 --format json
 
 # Inspect all memories with freshness scores
 memwatch report
@@ -225,6 +234,22 @@ final_score = min(1.0, base_score + access_boost + recency_boost)
 ```
 
 Labels: `fresh` (≥0.8), `aging` (≥0.5), `stale` (≥0.3), `expired` (<0.3)
+
+### Memory lifecycle
+
+```
+ACTIVE ──score < stale_threshold (0.3)──▶ STALE ──score < expire_threshold (0.1)──▶ EXPIRED
+   ▲                                        │
+   └──── re-add / frequent access ──────────┘
+ACTIVE/STALE ── check(..., auto_update=True), confidence > 0.6 ──▶ CONTRADICTED
+```
+
+STALE memories are still returned by `get()`, re-scored on every `check()`/`refresh()`,
+listed in `WatchResult.stale_memories` and `report()["alerts"]`, and expire once they
+decay below `expire_threshold`. Re-adding a key with `add()` resets its decay clock.
+
+`days_until_stale` uses the full score formula (including access/recency boosts), so it
+matches what `score()` will report on that day.
 
 ## Benchmarks
 

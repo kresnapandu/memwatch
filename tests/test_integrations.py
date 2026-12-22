@@ -1,7 +1,9 @@
-import pytest
-import sqlite3
 import os
+import sqlite3
 import tempfile
+
+import pytest
+
 from memwatch.core import MemWatch
 from memwatch.integrations.langchain_adapter import WatchedMemory
 from memwatch.integrations.sqlite_adapter import SQLiteWatchAdapter
@@ -166,7 +168,8 @@ class TestSQLiteWatchAdapter:
             adapter.close()
 
     def test_missing_table_raises_error(self):
-        import tempfile, os
+        import os
+        import tempfile
         # Use a real temp file for source, but in-memory watch db
         fd, src = tempfile.mkstemp(suffix=".db")
         os.close(fd)

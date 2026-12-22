@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memwatch"
-version = "0.1.0"
+version = "0.2.0"
 description = "Memory staleness detection and auto-expiry for LLM agents"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -20,6 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 
 # Zero mandatory dependencies — fully standalone
@@ -46,9 +47,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/USERNAME/memwatch"
-Repository = "https://github.com/USERNAME/memwatch"
-Issues = "https://github.com/USERNAME/memwatch/issues"
+Homepage = "https://github.com/kresnapandu/memwatch"
+Repository = "https://github.com/kresnapandu/memwatch"
+Issues = "https://github.com/kresnapandu/memwatch/issues"
 
 [project.scripts]
 memwatch = "memwatch.cli:main"
@@ -68,6 +69,5 @@ select = ["E", "F", "I"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.9"
 warn_return_any = true
 warn_unused_configs = true

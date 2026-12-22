@@ -1,6 +1,8 @@
+import copy
+import math
 from dataclasses import dataclass
-from typing import Dict
 from enum import Enum
+from typing import Any, Dict, Optional
 
 
 class MemoryCategory(str, Enum):
@@ -24,10 +26,22 @@ class CategoryTTL:
     decay_factor: float         # faktor decay per hari (0 < x < 1)
     description: str
 
+    @staticmethod
+    def decay_for_half_life(days: float) -> float:
+        """Decay factor per hari sehingga decay_factor ** days == 0.5."""
+        if days <= 0:
+            raise ValueError(f"half_life_days must be positive, got {days}")
+        return float(0.5 ** (1.0 / days))
+
+    @property
+    def effective_half_life(self) -> float:
+        """Half-life (hari) yang benar-benar dihasilkan decay_factor."""
+        return float(math.log(0.5) / math.log(self.decay_factor))
+
 
 # Nilai ini berdasarkan riset MemoryBank (Ebbinghaus curve) dan
 # Stanford Generative Agents paper tentang memory decay
-DEFAULT_TTL_CONFIG: Dict[str, CategoryTTL] = {
+DEFAULT_TTL_CONFIG: Dict[MemoryCategory, CategoryTTL] = {
     MemoryCategory.EMPLOYMENT: CategoryTTL(
         half_life_days=180,     # pekerjaan berubah rata-rata tiap 2-3 tahun
         min_freshness=0.15,
@@ -96,21 +110,46 @@ class TTLConfig:
         mw = MemWatch(ttl_config=config)
     """
 
-    def __init__(self, overrides: Dict[str, dict] = None):
-        self._config = {k.value: v for k, v in DEFAULT_TTL_CONFIG.items()}
+    def __init__(self, overrides: Optional[Dict[str, Dict[str, Any]]] = None):
+        # Deep copy: setiap instance punya config sendiri. Tanpa ini,
+        # set_half_life() pada satu instance ikut mengubah DEFAULT_TTL_CONFIG
+        # dan semua TTLConfig lain di proses yang sama.
+        self._config: Dict[str, CategoryTTL] = {
+            str(k.value): copy.deepcopy(v) for k, v in DEFAULT_TTL_CONFIG.items()
+        }
         if overrides:
             for cat, values in overrides.items():
-                if cat in self._config:
-                    for attr, val in values.items():
-                        setattr(self._config[cat], attr, val)
+                if cat not in self._config:
+                    base = copy.deepcopy(self._config[MemoryCategory.GENERAL.value])
+                    base.description = f"Custom category '{cat}'"
+                    self._config[cat] = base
+                ttl = self._config[cat]
+                for attr, val in values.items():
+                    if not hasattr(ttl, attr):
+                        raise ValueError(f"Unknown TTL attribute '{attr}' for '{cat}'")
+                    setattr(ttl, attr, val)
+                # half_life tanpa decay_factor eksplisit → turunkan decay_factor
+                if "half_life_days" in values and "decay_factor" not in values:
+                    ttl.decay_factor = CategoryTTL.decay_for_half_life(ttl.half_life_days)
 
     def get(self, category: str) -> CategoryTTL:
-        return self._config.get(category, self._config[MemoryCategory.GENERAL])
+        return self._config.get(category, self._config[MemoryCategory.GENERAL.value])
+
+    def categories(self) -> list:
+        return list(self._config)
 
     def set_half_life(self, category: str, days: float) -> None:
-        if category in self._config:
-            self._config[category].half_life_days = days
-            self._config[category].decay_factor = 0.5 ** (1 / days)
+        """
+        Set half-life untuk kategori. Kategori yang belum ada akan dibuat
+        (mewarisi min_freshness dari 'general').
+        """
+        decay = CategoryTTL.decay_for_half_life(days)
+        if category not in self._config:
+            base = copy.deepcopy(self._config[MemoryCategory.GENERAL.value])
+            base.description = f"Custom category '{category}'"
+            self._config[category] = base
+        self._config[category].half_life_days = days
+        self._config[category].decay_factor = decay
 
     def to_dict(self) -> Dict:
         return {

@@ -5,7 +5,7 @@ Thanks for your interest! Here's how to get set up and contribute.
 ## Setup
 
 ```bash
-git clone https://github.com/USERNAME/memwatch.git
+git clone https://github.com/kresnapandu/memwatch.git
 cd memwatch
 pip install -e ".[dev]"
 ```

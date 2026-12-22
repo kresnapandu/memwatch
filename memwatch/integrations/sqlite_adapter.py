@@ -3,12 +3,20 @@ Adapter untuk membaca memory dari SQLite database yang sudah ada dan
 menjalankan staleness check di atasnya tanpa mengubah schema database asli.
 """
 
-from typing import List, Dict, Optional
-from datetime import datetime, timezone
 import sqlite3
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
 
 from ..core import MemWatch
-from ..store import Memory
+from ..store import Memory, MemoryStatus
+
+
+def _quote_ident(name: str) -> str:
+    """Quote identifier SQLite. Nama tabel/kolom tidak bisa diparameterkan,
+    jadi tanpa quoting ini input seperti 'x; DROP TABLE y' masuk ke query."""
+    if not name or "\x00" in name:
+        raise ValueError(f"Invalid SQL identifier: {name!r}")
+    return '"' + name.replace('"', '""') + '"'
 
 
 class SQLiteWatchAdapter:
@@ -61,7 +69,7 @@ class SQLiteWatchAdapter:
             cols.append(self.category_column)
         if self.created_at_column:
             cols.append(self.created_at_column)
-        return f"SELECT {', '.join(cols)} FROM {self.table_name}"
+        return f"SELECT {', '.join(_quote_ident(c) for c in cols)} FROM {_quote_ident(self.table_name)}"
 
     def sync(self) -> int:
         """
@@ -101,9 +109,15 @@ class SQLiteWatchAdapter:
                         pass  # fallback to now
 
             # Add or update in memwatch store
+            key, value = str(key), str(value)
             existing = self.watch.store.get_by_key(key)
             if existing:
-                existing.value = value
+                if existing.value != value:
+                    # Nilai berubah di source → fakta baru, reset umur decay
+                    existing.value = value
+                    existing.created_at = created_at
+                    existing.last_accessed = max(existing.last_accessed, created_at)
+                    existing.status = MemoryStatus.ACTIVE
                 existing.category = category
                 self.watch.store.update(existing)
             else:
@@ -148,9 +162,10 @@ class SQLiteWatchAdapter:
 
     def list_stale(self, threshold: Optional[float] = None) -> List[Memory]:
         """Return list of memories below freshness threshold."""
-        th = threshold or self.watch.stale_threshold
+        th = self.watch.stale_threshold if threshold is None else threshold
+        self.watch.refresh()
         return [
-            m for m in self.watch.store.get_all_active()
+            m for m in self.watch.store.get_all_live()
             if m.freshness_score < th
         ]
 

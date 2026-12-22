@@ -15,10 +15,10 @@ Quickstart:
 """
 
 from .core import MemWatch
-from .scorer import FreshnessScorer
 from .detector import ContradictionDetector
-from .ttl_config import TTLConfig, MemoryCategory
+from .scorer import FreshnessScorer
 from .store import Memory, MemoryStore
+from .ttl_config import MemoryCategory, TTLConfig
 
 __all__ = [
     "MemWatch",
@@ -29,4 +29,4 @@ __all__ = [
     "Memory",
     "MemoryStore",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -1,5 +1,5 @@
-import pytest
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+
 from memwatch.scorer import FreshnessScorer
 from memwatch.store import Memory
 from memwatch.ttl_config import TTLConfig

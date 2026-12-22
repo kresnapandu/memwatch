@@ -13,10 +13,25 @@ Commands:
 import argparse
 import json
 import sys
+from typing import List, Optional
+
+from . import __version__
 from .core import MemWatch
 
 
-def main():
+def _make_stdout_safe() -> None:
+    """Hindari UnicodeEncodeError (✓, █, ═) di console/pipe non-UTF-8 (mis. Windows cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _make_stdout_safe()
     parser = argparse.ArgumentParser(
         prog="memwatch",
         description="Memory staleness detection for LLM agents",
@@ -32,6 +47,7 @@ Examples:
   memwatch stats
         """,
     )
+    parser.add_argument("--version", action="version", version=f"memwatch {__version__}")
     parser.add_argument("--db", default="memwatch.db", help="Database path (default: memwatch.db)")
     parser.add_argument("--threshold", type=float, default=0.3,
                         help="Freshness threshold for stale detection (default: 0.3)")
@@ -51,7 +67,11 @@ Examples:
     check_p.add_argument("text", help="New text to check against stored memories")
     check_p.add_argument("--category", default=None, help="Only check memories in this category")
     check_p.add_argument("--auto-update", action="store_true",
-                         help="Automatically mark contradicted memories as stale")
+                         help="Automatically mark contradicted memories as contradicted")
+    check_p.add_argument("--min-confidence", type=float, default=0.0,
+                         help="Hide contradictions below this confidence (0-1)")
+    check_p.add_argument("--format", choices=["json", "text"], default="text",
+                         help="Output format (default: text)")
 
     # report
     report_p = subparsers.add_parser("report", help="Show memory health report")
@@ -68,11 +88,11 @@ Examples:
     # stats
     subparsers.add_parser("stats", help="Show memory statistics")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not args.command:
         parser.print_help()
-        sys.exit(0)
+        return 0
 
     mw = MemWatch(
         db_path=args.db,
@@ -86,8 +106,12 @@ Examples:
             print(f"✓ Added: {mem.key} = {mem.value} [{mem.category}] (id: {mem.id[:8]})")
 
         elif args.command == "check":
-            auto_update = getattr(args, "auto_update", False)
-            result = mw.check(args.text, args.category, auto_update)
+            result = mw.check(
+                args.text, args.category, args.auto_update, args.min_confidence
+            )
+            if args.format == "json":
+                print(json.dumps(result.to_dict(), indent=2, default=str))
+                return 0
             print(f"\n{result.summary}")
             if result.contradictions:
                 print(f"\nContradictions found ({len(result.contradictions)}):")
@@ -128,7 +152,7 @@ Examples:
                 print(f"✓ Forgotten: {args.key}")
             else:
                 print(f"✗ Not found: {args.key}")
-                sys.exit(1)
+                return 1
 
         elif args.command == "stats":
             stats = mw.store.stats()
@@ -151,6 +175,7 @@ Examples:
 
     finally:
         mw.close()
+    return 0
 
 
 def _print_table_report(report: dict):
@@ -179,7 +204,7 @@ def _print_table_report(report: dict):
         print(f"  {'─'*72}")
         for mem in sorted(memories, key=lambda m: m["freshness_score"]):
             days = mem.get("days_until_stale", 0)
-            days_str = f"{days:.0f}d" if isinstance(days, (int, float)) and days != float("inf") else "∞"
+            days_str = f"{days:.0f}d" if isinstance(days, (int, float)) and days != float("inf") else "never"
             key_str = mem["key"][:21]
             val_str = str(mem["value"])[:19]
             print(
@@ -188,7 +213,7 @@ def _print_table_report(report: dict):
             )
 
     if report.get("by_category"):
-        print(f"\n  BY CATEGORY:")
+        print("\n  BY CATEGORY:")
         for cat, data in report["by_category"].items():
             print(f"    {cat:<15} count={data['count']} avg_freshness={data['avg_freshness']:.2f}")
 
@@ -196,4 +221,4 @@ def _print_table_report(report: dict):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

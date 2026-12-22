@@ -1,10 +1,12 @@
+import json
+import re
+import sqlite3
+import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any, List
 from enum import Enum
-import uuid
-import json
-import sqlite3
+from typing import Any, Dict, List, Optional, Sequence
 
 
 class MemoryStatus(str, Enum):
@@ -12,6 +14,28 @@ class MemoryStatus(str, Enum):
     STALE = "stale"
     EXPIRED = "expired"
     CONTRADICTED = "contradicted"
+
+
+# Status yang masih "hidup": masih dipakai agent, masih di-rescore, dan masih
+# bisa dicek kontradiksinya. STALE = sudah lewat threshold tapi belum di-expire.
+LIVE_STATUSES = (MemoryStatus.ACTIVE.value, MemoryStatus.STALE.value)
+_LIVE_SQL = "status IN ('active','stale')"
+
+
+def _parse_ts(value: str) -> datetime:
+    """Parse ISO timestamp; timestamp naive dianggap UTC."""
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+_WORD_RE = re.compile(r"[\w@.+-]+", re.UNICODE)
+
+
+def tokenize(text: str) -> List[str]:
+    """Lowercase tokens tanpa tanda baca di ujung ("google." -> "google")."""
+    return [t.strip(".-+") for t in _WORD_RE.findall(text.lower()) if t.strip(".-+")]
 
 
 @dataclass
@@ -49,8 +73,8 @@ class Memory:
     @classmethod
     def from_dict(cls, d: Dict) -> "Memory":
         d = d.copy()
-        d["created_at"] = datetime.fromisoformat(d["created_at"])
-        d["last_accessed"] = datetime.fromisoformat(d["last_accessed"])
+        d["created_at"] = _parse_ts(d["created_at"])
+        d["last_accessed"] = _parse_ts(d["last_accessed"])
         d["status"] = MemoryStatus(d["status"])
         if isinstance(d.get("metadata"), str):
             d["metadata"] = json.loads(d["metadata"]) if d["metadata"] else {}
@@ -60,16 +84,43 @@ class Memory:
 class MemoryStore:
     """
     SQLite-backed persistent store untuk Memory objects.
-    Thread-safe, mendukung concurrent reads.
+
+    Thread-safe: satu koneksi dibagi antar thread, setiap operasi dijaga
+    oleh RLock. Database file memakai WAL agar reader lain (proses lain)
+    tidak terblokir oleh writer.
     """
 
     STALE_THRESHOLD = 0.3
 
-    def __init__(self, db_path: str = ":memory:"):
+    def __init__(self, db_path: str = ":memory:", stale_threshold: float = STALE_THRESHOLD):
         self.db_path = db_path
+        self.stale_threshold = stale_threshold
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        if db_path != ":memory:" and not db_path.startswith("file::memory:"):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.DatabaseError:
+                pass  # mis. filesystem yang tidak mendukung WAL
         self._init_schema()
+
+    def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[sqlite3.Row]:
+        # Fetch harus terjadi di dalam lock: cursor dari koneksi bersama
+        # tidak aman dibaca sementara thread lain mengeksekusi query.
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
+        with self._lock:
+            row: Optional[sqlite3.Row] = self._conn.execute(sql, params).fetchone()
+            return row
+
+    def _write(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            self._conn.commit()
+            return cur
 
     def _init_schema(self):
         self._conn.executescript("""
@@ -98,14 +149,14 @@ class MemoryStore:
 
     def _row_to_memory(self, row: sqlite3.Row) -> Memory:
         d = dict(row)
-        d["created_at"] = datetime.fromisoformat(d["created_at"])
-        d["last_accessed"] = datetime.fromisoformat(d["last_accessed"])
+        d["created_at"] = _parse_ts(d["created_at"])
+        d["last_accessed"] = _parse_ts(d["last_accessed"])
         d["status"] = MemoryStatus(d["status"])
         d["metadata"] = json.loads(d["metadata"]) if d["metadata"] else {}
         return Memory(**d)
 
     def add(self, memory: Memory) -> Memory:
-        self._conn.execute(
+        self._write(
             """INSERT INTO memories
                (id, key, value, category, source, created_at, last_accessed,
                 access_count, freshness_score, status, metadata, contradicted_by)
@@ -125,37 +176,59 @@ class MemoryStore:
                 memory.contradicted_by,
             ),
         )
-        self._conn.commit()
         return memory
 
     def get(self, memory_id: str) -> Optional[Memory]:
-        row = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM memories WHERE id = ?", (memory_id,)
-        ).fetchone()
+        )
         return self._row_to_memory(row) if row else None
 
-    def get_by_key(self, key: str) -> Optional[Memory]:
-        row = self._conn.execute(
-            "SELECT * FROM memories WHERE key = ? AND status = 'active' LIMIT 1",
+    def get_by_key(self, key: str, include_stale: bool = True) -> Optional[Memory]:
+        """
+        Ambil memory hidup untuk key ini. Default termasuk status STALE —
+        memory stale masih ada (hanya kurang dipercaya) sampai di-expire.
+        """
+        statuses = "status IN ('active','stale')" if include_stale else "status = 'active'"
+        row = self._fetchone(
+            f"SELECT * FROM memories WHERE key = ? AND {statuses} "
+            "ORDER BY created_at DESC LIMIT 1",
             (key,),
-        ).fetchone()
+        )
         return self._row_to_memory(row) if row else None
 
     def get_all_active(self) -> List[Memory]:
-        rows = self._conn.execute(
+        """Memory berstatus ACTIVE saja (freshness >= stale threshold)."""
+        rows = self._fetchall(
             "SELECT * FROM memories WHERE status = 'active' ORDER BY freshness_score DESC"
-        ).fetchall()
+        )
+        return [self._row_to_memory(r) for r in rows]
+
+    def get_all_live(self) -> List[Memory]:
+        """Memory ACTIVE + STALE: semua yang belum expired/contradicted."""
+        rows = self._fetchall(
+            f"SELECT * FROM memories WHERE {_LIVE_SQL} ORDER BY freshness_score DESC"
+        )
+        return [self._row_to_memory(r) for r in rows]
+
+    def get_all(self, status: Optional[str] = None) -> List[Memory]:
+        if status:
+            rows = self._fetchall(
+                "SELECT * FROM memories WHERE status = ? ORDER BY created_at", (status,)
+            )
+        else:
+            rows = self._fetchall("SELECT * FROM memories ORDER BY created_at")
         return [self._row_to_memory(r) for r in rows]
 
     def get_by_category(self, category: str) -> List[Memory]:
-        rows = self._conn.execute(
-            "SELECT * FROM memories WHERE category = ? AND status = 'active'",
+        rows = self._fetchall(
+            f"SELECT * FROM memories WHERE category = ? AND {_LIVE_SQL}",
             (category,),
-        ).fetchall()
+        )
         return [self._row_to_memory(r) for r in rows]
 
     def update(self, memory: Memory) -> Memory:
-        self._conn.execute(
+        self._write(
             """UPDATE memories SET
                key=?, value=?, category=?, source=?, created_at=?, last_accessed=?,
                access_count=?, freshness_score=?, status=?, metadata=?, contradicted_by=?
@@ -175,77 +248,107 @@ class MemoryStore:
                 memory.id,
             ),
         )
-        self._conn.commit()
         return memory
 
-    def update_freshness(self, memory_id: str, score: float) -> None:
-        new_status = MemoryStatus.STALE.value if score < self.STALE_THRESHOLD else MemoryStatus.ACTIVE.value
-        self._conn.execute(
-            "UPDATE memories SET freshness_score=?, status=? WHERE id=? AND status NOT IN ('expired','contradicted')",
+    def update_freshness(
+        self, memory_id: str, score: float, stale_threshold: Optional[float] = None
+    ) -> None:
+        """
+        Simpan score baru. Status ACTIVE/STALE diturunkan dari score —
+        memory STALE yang kembali segar (mis. sering diakses) jadi ACTIVE lagi.
+        """
+        th = self.stale_threshold if stale_threshold is None else stale_threshold
+        new_status = MemoryStatus.STALE.value if score < th else MemoryStatus.ACTIVE.value
+        self._write(
+            f"UPDATE memories SET freshness_score=?, status=? WHERE id=? AND {_LIVE_SQL}",
             (round(score, 4), new_status, memory_id),
         )
-        self._conn.commit()
+
+    def update_freshness_many(
+        self, scores: Dict[str, float], stale_threshold: Optional[float] = None
+    ) -> None:
+        """Batch update_freshness dalam satu transaksi."""
+        th = self.stale_threshold if stale_threshold is None else stale_threshold
+        rows = [
+            (
+                round(score, 4),
+                MemoryStatus.STALE.value if score < th else MemoryStatus.ACTIVE.value,
+                mid,
+            )
+            for mid, score in scores.items()
+        ]
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                f"UPDATE memories SET freshness_score=?, status=? WHERE id=? AND {_LIVE_SQL}",
+                rows,
+            )
+            self._conn.commit()
 
     def mark_contradicted(self, memory_id: str, contradicted_by_id: str) -> None:
-        self._conn.execute(
+        self._write(
             "UPDATE memories SET status='contradicted', contradicted_by=? WHERE id=?",
             (contradicted_by_id, memory_id),
         )
-        self._conn.commit()
 
     def expire_stale(self, threshold: float = 0.1) -> List[str]:
-        rows = self._conn.execute(
-            "SELECT id FROM memories WHERE freshness_score < ? AND status NOT IN ('expired','contradicted')",
-            (threshold,),
-        ).fetchall()
-        ids = [r["id"] for r in rows]
-        if ids:
-            placeholders = ",".join("?" * len(ids))
-            self._conn.execute(
-                f"UPDATE memories SET status='expired' WHERE id IN ({placeholders})",
-                ids,
-            )
-            self._conn.commit()
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id FROM memories WHERE freshness_score < ? AND {_LIVE_SQL}",
+                (threshold,),
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                self._conn.execute(
+                    f"UPDATE memories SET status='expired' WHERE id IN ({placeholders})",
+                    ids,
+                )
+                self._conn.commit()
         return ids
 
     def search_similar(self, text: str, limit: int = 5) -> List[Memory]:
-        words = [w for w in text.lower().split() if len(w) > 3]
+        words = sorted({w for w in tokenize(text) if len(w) > 3})
         if not words:
-            return self.get_all_active()[:limit]
+            return self.get_all_live()[:limit]
 
-        # Build OR conditions for each word
+        # Escape wildcard LIKE supaya "100%" atau "a_b" dicocokkan literal
+        def esc(w: str) -> str:
+            return w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
         conditions = " OR ".join(
-            ["LOWER(value) LIKE ? OR LOWER(key) LIKE ?"] * len(words)
+            ["LOWER(value) LIKE ? ESCAPE '\\' OR LOWER(key) LIKE ? ESCAPE '\\'"] * len(words)
         )
-        params = []
+        params: List[Any] = []
         for w in words:
-            params.extend([f"%{w}%", f"%{w}%"])
+            params.extend([f"%{esc(w)}%", f"%{esc(w)}%"])
 
-        rows = self._conn.execute(
+        rows = self._fetchall(
             f"""SELECT * FROM memories
-                WHERE status = 'active' AND ({conditions})
+                WHERE {_LIVE_SQL} AND ({conditions})
                 ORDER BY freshness_score DESC
                 LIMIT ?""",
             params + [limit],
-        ).fetchall()
+        )
         return [self._row_to_memory(r) for r in rows]
 
     def stats(self) -> Dict:
-        row = self._conn.execute(
+        row = self._fetchone(
             """SELECT
                SUM(CASE WHEN status='active'       THEN 1 ELSE 0 END) as total_active,
                SUM(CASE WHEN status='stale'        THEN 1 ELSE 0 END) as total_stale,
                SUM(CASE WHEN status='expired'      THEN 1 ELSE 0 END) as total_expired,
                SUM(CASE WHEN status='contradicted' THEN 1 ELSE 0 END) as total_contradicted,
-               AVG(CASE WHEN status='active' THEN freshness_score END) as avg_freshness_score,
+               AVG(CASE WHEN status IN ('active','stale') THEN freshness_score END) as avg_freshness_score,
                MIN(created_at) as oldest_created
             FROM memories"""
-        ).fetchone()
+        )
+        assert row is not None  # aggregate query selalu mengembalikan satu baris
 
         oldest_days = 0.0
         if row["oldest_created"]:
-            from datetime import timezone as tz
-            oldest = datetime.fromisoformat(row["oldest_created"])
+            oldest = _parse_ts(row["oldest_created"])
             oldest_days = (datetime.now(timezone.utc) - oldest).total_seconds() / 86400
 
         return {
@@ -258,4 +361,5 @@ class MemoryStore:
         }
 
     def close(self):
-        self._conn.close()
+        with self._lock:
+            self._conn.close()

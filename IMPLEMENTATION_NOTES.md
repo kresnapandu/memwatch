@@ -1,4 +1,4 @@
-# Implementation Notes — memwatch v0.1.0
+# Implementation Notes — memwatch
 
 ## Key Design Decisions
 
@@ -32,7 +32,7 @@ Click is excellent but it's a dependency. `argparse` ships with Python. Given th
 
 **No multi-user isolation in the store.** `MemoryStore` is a single flat table. If your agent handles multiple users, you need to either use separate `db_path` files per user, or add a `user_id` column to the schema (a planned v0.2.0 feature).
 
-**SQLite WAL mode not enabled by default.** For single-writer / many-reader patterns this is fine. For high-concurrency production scenarios, callers can enable WAL mode manually after creating the `MemoryStore` by executing `PRAGMA journal_mode=WAL` on the connection.
+**Concurrency.** Since v0.2.0 file databases use WAL mode and `MemoryStore` serializes access to its shared connection with an `RLock` (fetches included), so one `MemWatch` can be used from several threads. Multiple processes writing the same file still rely on SQLite's own locking.
 
 **Embeddings are sentence-transformers only.** If you use a different embedding provider (OpenAI, Cohere, local Ollama), you'd need to subclass `ContradictionDetector` and override `_semantic_check`. This is documented as a roadmap item.
 

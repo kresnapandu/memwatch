@@ -1,6 +1,7 @@
 import pytest
-from memwatch.store import MemoryStore, Memory
+
 from memwatch.detector import ContradictionDetector, ContradictionLevel
+from memwatch.store import Memory, MemoryStore
 
 
 @pytest.fixture

@@ -1,10 +1,10 @@
-from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
-from .store import Memory, MemoryStore, MemoryStatus
-from .scorer import FreshnessScorer
 from .detector import ContradictionDetector, ContradictionResult
+from .scorer import FreshnessScorer
+from .store import Memory, MemoryStatus, MemoryStore
 from .ttl_config import TTLConfig
 
 
@@ -16,6 +16,19 @@ class WatchResult:
     expired_count: int                          # berapa yang di-expire otomatis
     suggested_updates: List[Dict]               # update yang disarankan
     summary: str                                # human-readable summary
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "summary": self.summary,
+            "contradictions": [c.to_dict() for c in self.contradictions],
+            "stale_memories": [m.to_dict() for m in self.stale_memories],
+            "expired_count": self.expired_count,
+            "suggested_updates": self.suggested_updates,
+        }
+
+
+def _plural(n: int, singular: str, plural: str) -> str:
+    return f"{n} {singular if n == 1 else plural}"
 
 
 class MemWatch:
@@ -46,12 +59,21 @@ class MemWatch:
         stale_threshold: float = 0.3,
         auto_expire: bool = True,
         use_embeddings: bool = True,
+        expire_threshold: float = 0.1,
+        auto_update_confidence: float = 0.6,
     ):
-        self.store = MemoryStore(db_path)
+        if not 0.0 <= expire_threshold <= stale_threshold <= 1.0:
+            raise ValueError(
+                "Require 0 <= expire_threshold <= stale_threshold <= 1 "
+                f"(got expire={expire_threshold}, stale={stale_threshold})"
+            )
+        self.store = MemoryStore(db_path, stale_threshold=stale_threshold)
         self.scorer = FreshnessScorer(ttl_config)
         self.detector = ContradictionDetector(self.store, use_embeddings)
         self.stale_threshold = stale_threshold
+        self.expire_threshold = expire_threshold
         self.auto_expire = auto_expire
+        self.auto_update_confidence = auto_update_confidence
 
     def add(
         self,
@@ -74,16 +96,26 @@ class MemWatch:
         Returns:
             Memory: Object memory yang baru dibuat
         """
-        # Cek apakah key sudah ada — kalau ada, update instead of duplicate
+        if not key or not str(key).strip():
+            raise ValueError("Memory key must be a non-empty string")
+        value = str(value)
+
+        # Cek apakah key sudah ada — kalau ada, update instead of duplicate.
+        # add() berarti fakta ini baru saja dinyatakan/dikonfirmasi, jadi jam
+        # decay di-reset. Tanpa reset, nilai baru langsung mewarisi umur
+        # nilai lama (mis. employer baru langsung "stale").
         existing = self.store.get_by_key(key)
         if existing:
+            now = datetime.now(timezone.utc)
             existing.value = value
             existing.category = category
             existing.source = source
-            existing.last_accessed = datetime.now(timezone.utc)
+            existing.created_at = now
+            existing.last_accessed = now
             existing.freshness_score = 1.0
             existing.status = MemoryStatus.ACTIVE
-            existing.metadata = metadata or {}
+            if metadata is not None:
+                existing.metadata = metadata
             return self.store.update(existing)
 
         memory = Memory(
@@ -100,6 +132,7 @@ class MemWatch:
         new_text: str,
         category: Optional[str] = None,
         auto_update: bool = False,
+        min_confidence: float = 0.0,
     ) -> WatchResult:
         """
         Cek apakah teks baru mengandung kontradiksi dengan memory yang ada,
@@ -108,39 +141,36 @@ class MemWatch:
         Args:
             new_text: Informasi baru yang masuk (dari user atau environment)
             category: Filter ke kategori tertentu
-            auto_update: Kalau True, otomatis mark contradicted memories sebagai stale
+            auto_update: Kalau True, memory dengan kontradiksi berconfidence
+                > auto_update_confidence ditandai CONTRADICTED
+            min_confidence: Abaikan kontradiksi di bawah confidence ini
 
         Returns:
             WatchResult: Ringkasan hasil check
         """
-        # 1. Refresh semua freshness scores
-        all_memories = self.store.get_all_active()
-        for mem in all_memories:
-            new_score = self.scorer.score(mem)
-            self.store.update_freshness(mem.id, new_score)
+        # 1. Refresh semua freshness scores (active + stale)
+        self.refresh()
 
         # 2. Deteksi kontradiksi
-        contradictions = self.detector.check(new_text, category)
+        contradictions = self.detector.check(new_text, category, min_confidence)
 
         # 3. Auto-update kalau diminta
         if auto_update:
+            marker = "text:" + new_text[:200]
             for result in contradictions:
-                if result.contradicted_memory and result.confidence > 0.6:
-                    self.store.mark_contradicted(
-                        result.contradicted_memory.id,
-                        "new_text_input"
-                    )
+                if result.contradicted_memory and result.confidence > self.auto_update_confidence:
+                    self.store.mark_contradicted(result.contradicted_memory.id, marker)
 
-        # 4. Cari stale memories (re-fetch after score updates)
+        # 4. Auto-expire kalau diaktifkan
+        expired_ids: List[str] = []
+        if self.auto_expire:
+            expired_ids = self.store.expire_stale(threshold=self.expire_threshold)
+
+        # 5. Stale = masih hidup tapi di bawah threshold
         stale = [
-            m for m in self.store.get_all_active()
+            m for m in self.store.get_all_live()
             if m.freshness_score < self.stale_threshold
         ]
-
-        # 5. Auto-expire kalau diaktifkan
-        expired_ids = []
-        if self.auto_expire:
-            expired_ids = self.store.expire_stale(threshold=0.1)
 
         # 6. Build suggested updates
         suggested_updates = []
@@ -150,6 +180,7 @@ class MemWatch:
                     "action": result.suggested_action,
                     "memory_key": result.contradicted_memory.key,
                     "old_value": result.contradicted_memory.value,
+                    "new_value": result.new_value,
                     "reason": result.reason,
                     "confidence": result.confidence,
                 })
@@ -157,11 +188,11 @@ class MemWatch:
         # 7. Build human-readable summary
         parts = []
         if contradictions:
-            parts.append(f"{len(contradictions)} contradiction(s) detected")
+            parts.append(_plural(len(contradictions), "contradiction", "contradictions") + " detected")
         if stale:
-            parts.append(f"{len(stale)} stale memorie(s)")
+            parts.append(_plural(len(stale), "stale memory", "stale memories"))
         if expired_ids:
-            parts.append(f"{len(expired_ids)} memorie(s) expired")
+            parts.append(_plural(len(expired_ids), "memory", "memories") + " expired")
         if not parts:
             parts.append("All memories fresh, no contradictions detected")
 
@@ -175,33 +206,38 @@ class MemWatch:
 
     def get(self, key: str) -> Optional[Memory]:
         """
-        Ambil memory by key. Otomatis update last_accessed dan increment access_count.
+        Ambil memory by key (active atau stale). Otomatis update last_accessed,
+        increment access_count, dan hitung ulang freshness score.
         """
         mem = self.store.get_by_key(key)
         if mem:
             mem.last_accessed = datetime.now(timezone.utc)
             mem.access_count += 1
+            mem.freshness_score = self.scorer.score(mem)
+            mem.status = (
+                MemoryStatus.STALE if mem.freshness_score < self.stale_threshold
+                else MemoryStatus.ACTIVE
+            )
             self.store.update(mem)
         return mem
 
     def refresh(self) -> Dict[str, float]:
         """
-        Recalculate freshness score untuk semua active memories.
+        Recalculate freshness score untuk semua memory hidup (active + stale).
         Return dict {memory_key: new_score}.
         """
-        all_memories = self.store.get_all_active()
-        results = {}
-        for mem in all_memories:
-            new_score = self.scorer.score(mem)
-            self.store.update_freshness(mem.id, new_score)
-            results[mem.key] = new_score
-        return results
+        now = datetime.now(timezone.utc)
+        memories = self.store.get_all_live()
+        scores = {m.id: self.scorer.score(m, now) for m in memories}
+        self.store.update_freshness_many(scores, self.stale_threshold)
+        return {m.key: scores[m.id] for m in memories}
 
     def report(self) -> Dict:
         """
-        Generate laporan lengkap kondisi semua memories.
+        Generate laporan lengkap kondisi semua memory hidup (active + stale).
         """
-        all_memories = self.store.get_all_active()
+        self.refresh()
+        all_memories = self.store.get_all_live()
         now = datetime.now(timezone.utc)
 
         report: Dict[str, Any] = {
@@ -215,8 +251,8 @@ class MemWatch:
         category_scores: Dict[str, List[float]] = {}
 
         for mem in all_memories:
-            score = self.scorer.score(mem, now)
-            days_left = self.scorer.days_until_stale(mem, self.stale_threshold)
+            score = mem.freshness_score
+            days_left = self.scorer.days_until_stale(mem, self.stale_threshold, now)
             label = self.scorer.freshness_label(score)
 
             mem_data = {
@@ -226,7 +262,6 @@ class MemWatch:
             }
             report["memories"].append(mem_data)
 
-            # Alert kalau sudah sangat stale
             if score < self.stale_threshold:
                 report["alerts"].append({
                     "type": "stale_memory",
@@ -237,7 +272,6 @@ class MemWatch:
                     "message": f"Memory '{mem.key}' is stale (score={score:.2f}). Consider verifying.",
                 })
 
-            # Group by category
             cat = mem.category
             if cat not in report["by_category"]:
                 report["by_category"][cat] = {"count": 0, "avg_freshness": 0.0, "memories": []}
@@ -246,7 +280,6 @@ class MemWatch:
             report["by_category"][cat]["memories"].append(mem.key)
             category_scores[cat].append(score)
 
-        # Hitung avg freshness per category
         for cat, scores in category_scores.items():
             if scores:
                 report["by_category"][cat]["avg_freshness"] = round(

@@ -10,7 +10,8 @@ Usage:
     # memwatch otomatis deteksi kontradiksi dengan memory lama user_id u1
 """
 
-from typing import List, Dict, Optional, Any
+from typing import Any, Dict, List, Optional
+
 from ..core import MemWatch
 
 
@@ -89,7 +90,8 @@ class Mem0WatchedClient:
             results["mem0_results"] = mem0_results
 
         # Tambahkan info freshness dari memwatch
-        all_memories = self.watch.store.get_all_active()
+        self.watch.refresh()
+        all_memories = self.watch.store.get_all_live()
         fresh_memories = [
             m for m in all_memories
             if m.freshness_score >= self.watch.stale_threshold
