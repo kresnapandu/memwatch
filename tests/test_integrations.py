@@ -1,11 +1,14 @@
 import os
 import sqlite3
+import sys
 import tempfile
+from unittest.mock import Mock
 
 import pytest
 
 from memwatch.core import MemWatch
 from memwatch.integrations.langchain_adapter import WatchedMemory
+from memwatch.integrations.mem0_adapter import Mem0WatchedClient
 from memwatch.integrations.sqlite_adapter import SQLiteWatchAdapter
 
 
@@ -84,6 +87,56 @@ class TestMemWatchCore:
             mw.add("test", "value")
             result = mw.check("some text")
             assert result is not None
+
+
+class TestMem0WatchedClient:
+    messages = [{"role": "user", "content": "I now work at Anthropic"}]
+
+    def test_manual_seed_in_separate_watch_databases(self, monkeypatch, tmp_path):
+        monkeypatch.setitem(sys.modules, "mem0", None)
+        with Mem0WatchedClient(watch_db=str(tmp_path / "alice.db")) as alice:
+            alice.watch.add("employer", "Google", category="employment")
+        with Mem0WatchedClient(watch_db=str(tmp_path / "bob.db")) as bob:
+            result = bob.add(self.messages, user_id="bob")
+            assert result["watch_result"]["contradictions_found"] == 0
+            assert bob.search("employer", user_id="bob")["fresh_memories"] == []
+        with Mem0WatchedClient(watch_db=str(tmp_path / "alice.db")) as alice:
+            result = alice.add(self.messages, user_id="alice")
+            assert result["watch_result"]["summary"] == "1 contradiction detected."
+            assert alice.watch.get("employer") is None
+
+    @pytest.fixture
+    def remote(self, monkeypatch):
+        mem0 = Mock()
+        monkeypatch.setitem(sys.modules, "mem0", mem0)
+        return mem0.MemoryClient.return_value
+
+    @pytest.mark.parametrize(
+        "response, contradicted",
+        [
+            ({"event_id": "123", "status": "PENDING"}, False),
+            ({"event_id": "123", "status": "FAILED"}, False),
+            ({"event_id": "123", "status": "SUCCEEDED"}, True),
+            ({"results": [{"id": "456", "event": "ADD"}]}, True),
+        ],
+    )
+    def test_only_success_marks_a_seed_contradicted(self, remote, response, contradicted):
+        remote.add.return_value = response
+        with Mem0WatchedClient(watch_db=":memory:") as client:
+            client.watch.add("employer", "Google", category="employment")
+            result = client.add(self.messages, user_id="alice")
+            remote.add.assert_called_once_with(self.messages, user_id="alice")
+            assert result["mem0_result"] == response
+            assert result["watch_result"]["contradictions_found"] == 1
+            assert (client.watch.get("employer") is None) == contradicted
+
+    def test_failed_write_keeps_local_fact(self, remote):
+        remote.add.side_effect = ConnectionError("offline")
+        with Mem0WatchedClient(watch_db=":memory:") as client:
+            client.watch.add("employer", "Google", category="employment")
+            with pytest.raises(ConnectionError, match="offline"):
+                client.add(self.messages, user_id="alice")
+            assert client.watch.get("employer").value == "Google"
 
 
 class TestWatchedMemory:

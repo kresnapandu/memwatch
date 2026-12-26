@@ -2,12 +2,11 @@
 Adapter untuk menggunakan memwatch dengan mem0.
 
 Usage:
-    from mem0 import MemoryClient
     from memwatch.integrations.mem0_adapter import Mem0WatchedClient
 
-    client = Mem0WatchedClient(api_key="...", watch_db="memwatch.db")
+    client = Mem0WatchedClient(api_key="...", watch_db="u1.db")
+    client.watch.add("employer", "Google", category="employment")
     client.add([{"role": "user", "content": "I now work at Anthropic"}], user_id="u1")
-    # memwatch otomatis deteksi kontradiksi dengan memory lama user_id u1
 """
 
 from typing import Any, Dict, List, Optional
@@ -18,7 +17,7 @@ from ..core import MemWatch
 class Mem0WatchedClient:
     """
     Wrapper di atas mem0 MemoryClient yang menambahkan staleness detection.
-    Semua operasi add/search di-proxy melalui memwatch terlebih dahulu.
+    Gunakan satu watch_db per user. Isi fakta lokal dengan client.watch.add().
     """
 
     def __init__(
@@ -46,37 +45,30 @@ class Mem0WatchedClient:
         **kwargs
     ) -> Dict:
         """
-        Tambah memory dengan staleness check sebelum menyimpan ke mem0.
-
-        1. Extract teks dari messages
-        2. Run memwatch.check() untuk deteksi kontradiksi
-        3. Kalau ada kontradiksi, mark yang lama sebagai stale
-        4. Simpan ke mem0 kalau tersedia
-        5. Return hasil termasuk staleness warnings
+        Kirim pesan ke mem0 jika tersedia dan cek fakta lokal.
+        Fakta baru perlu ditambahkan secara eksplisit lewat watch.add().
         """
         # Extract content dari messages
         text = " ".join(
             m.get("content", "") for m in messages if m.get("role") == "user"
         )
 
-        # Check kontradiksi
-        watch_result = self.watch.check(text, auto_update=True)
-
-        result: Dict[str, Any] = {
-            "user_id": user_id,
-            "watch_result": {
-                "summary": watch_result.summary,
-                "contradictions_found": len(watch_result.contradictions),
-                "stale_memories": len(watch_result.stale_memories),
-                "suggested_updates": watch_result.suggested_updates,
-            },
-        }
-
-        # Forward ke mem0 kalau tersedia
+        result: Dict[str, Any] = {"user_id": user_id}
+        auto_update = True
         if self._mem0_available and self._client:
             mem0_result = self._client.add(messages, user_id=user_id, **kwargs)
             result["mem0_result"] = mem0_result
+            # Event asinkron yang masih pending atau gagal belum mengubah fakta.
+            if isinstance(mem0_result, dict) and "status" in mem0_result:
+                auto_update = mem0_result["status"] == "SUCCEEDED"
 
+        watch_result = self.watch.check(text, auto_update=auto_update)
+        result["watch_result"] = {
+            "summary": watch_result.summary,
+            "contradictions_found": len(watch_result.contradictions),
+            "stale_memories": len(watch_result.stale_memories),
+            "suggested_updates": watch_result.suggested_updates,
+        }
         return result
 
     def search(self, query: str, user_id: str, **kwargs) -> Dict:
