@@ -16,17 +16,8 @@ def main():
     # Untuk produksi: Mem0WatchedClient(api_key="your-key")
     client = Mem0WatchedClient(watch_db=":memory:")
 
-    # Simulate user conversation history
-    print("Step 1: Adding initial memory via conversation...")
-    result = client.add(
-        messages=[
-            {"role": "user", "content": "I work at Google as a software engineer in Jakarta"}
-        ],
-        user_id="user_001"
-    )
-    print(f"  {result['watch_result']['summary']}\n")
-
-    # Add some structured facts
+    # client.add() checks existing facts. Seed them explicitly for this user.
+    print("Step 1: Adding known facts to the local watch database...")
     client.watch.add("employer", "google", category="employment")
     client.watch.add("city", "jakarta", category="location")
     client.watch.add("role", "software engineer", category="employment")

@@ -132,19 +132,28 @@ Sample `memwatch report` output:
 
 ### mem0
 
+`client.add()` checks messages against facts you seed with `client.watch.add()`.
+It doesn't import facts from mem0. An empty watch database has nothing to
+contradict. Use a separate `watch_db` for each user because `user_id` only
+scopes the remote mem0 calls.
+
 ```python
 from memwatch.integrations.mem0_adapter import Mem0WatchedClient
 
-client = Mem0WatchedClient(api_key="your-mem0-key", watch_db="memwatch.db")
-
-# Add memory with staleness check
-result = client.add(
-    [{"role": "user", "content": "I now work at Anthropic"}],
-    user_id="user_123"
-)
-print(result["watch_result"]["summary"])
-# "1 contradiction(s) detected."
+with Mem0WatchedClient(api_key="your-mem0-key", watch_db="user_123.db") as client:
+    client.watch.add("employer", "Google", category="employment")
+    result = client.add(
+        [{"role": "user", "content": "I now work at Anthropic"}],
+        user_id="user_123",
+    )
+    print(result["watch_result"]["summary"])
+    # 1 contradiction detected.
 ```
+
+Pending or failed mem0 events can produce a warning without marking the
+local fact contradicted. Once you confirm the new employer, call
+`client.watch.add("employer", "Anthropic", category="employment")` inside
+the same context to update the local fact.
 
 ### LangChain
 
